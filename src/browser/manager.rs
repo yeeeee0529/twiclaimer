@@ -768,6 +768,21 @@ impl Inner {
         state.browser.as_ref().map(|browser| browser.get_version())
     }
 
+    /// 登入恢復：把 storageState 檔的 cookies 重新寫入目前的 context
+    /// （鎖內只取 context 的 Arc，await 在鎖外）。
+    async fn restore_login_state(&self) -> Result<(), DriverError> {
+        let context = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .context
+            .clone()
+            .ok_or_else(|| DriverError::new("Error", "Browser context is not running"))?;
+        context
+            .restore_storage_state_cookies(&self.config.storage_state_path)
+            .await
+    }
+
     /// 舊版 `reportNavigationOutcomes` 的處理本體（批次按到達順序串行）。
     async fn process_navigation_outcomes(
         self: &Arc<Self>,
@@ -2317,6 +2332,8 @@ pub(crate) trait BrowserManager: Send + Sync {
     fn get_page_count(&self) -> usize;
     fn get_browser_generation(&self) -> u64;
     fn get_browser_version(&self) -> Option<String>;
+    /// 登入恢復：以 storageState 檔的 cookies（含 `auth-token`）重新登入目前的 context。
+    async fn restore_login_state(&self) -> Result<(), DriverError>;
 }
 
 #[async_trait]
@@ -2351,6 +2368,10 @@ impl BrowserManager for DefaultBrowserManager {
 
     fn get_browser_version(&self) -> Option<String> {
         self.inner.get_browser_version()
+    }
+
+    async fn restore_login_state(&self) -> Result<(), DriverError> {
+        self.inner.restore_login_state().await
     }
 }
 

@@ -136,6 +136,15 @@ pub(crate) trait BrowserContextAdapter: Send + Sync {
 
     /// 舊版 `close()`。
     async fn close(&self) -> Result<(), DriverError>;
+
+    /// 登入恢復：把 storageState 檔的 cookies 重新寫入此 context。
+    /// 預設回錯誤（測試 fake 不需實作）；正式的 CDP context 覆寫。
+    async fn restore_storage_state_cookies(&self, _storage_state: &str) -> Result<(), DriverError> {
+        Err(DriverError::new(
+            "Error",
+            "restore_storage_state_cookies is not supported by this context",
+        ))
+    }
 }
 
 /// 舊版 `BrowserAdapter`。
@@ -614,6 +623,10 @@ impl BrowserContextAdapter for CdpContext {
 
     async fn close(&self) -> Result<(), DriverError> {
         CdpContext::close(self).await
+    }
+
+    async fn restore_storage_state_cookies(&self, storage_state: &str) -> Result<(), DriverError> {
+        CdpContext::restore_storage_state_cookies(self, std::path::Path::new(storage_state)).await
     }
 }
 

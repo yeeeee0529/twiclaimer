@@ -324,7 +324,7 @@ Chat ID 必須是加引號的整數字串，例如 `"5009748887"` 或 `"-1001234
 
 ### 主動推播
 
-服務啟動與停止、開台與下播、忠誠點數領取成功或 click 失敗、page crash、瀏覽器重啟、容器即將重啟（致命錯誤）。定時與手動重整不會推播。
+服務啟動與停止、開台與下播、忠誠點數領取成功或 click 失敗、page crash、瀏覽器重啟、容器即將重啟（致命錯誤）、Twitch 登入失效（自動重新登入 10 次仍失敗）。定時與手動重整不會推播。
 
 Bot token 具有管理能力，不得提交 Git 或貼到任何公開位置。
 
@@ -388,11 +388,12 @@ User ID 同樣必須是加引號的數字 snowflake ID。私訊只接受清單�
 ### 登入異常
 
 - `page_health_failed.reason: login_missing` 表示頁面顯示一般登入按鈕，`login_required` 表示明確的登入阻擋。兩者都不算健康觀看，也不代表忠誠點數正在累積。播放器錯誤與離線仍保留各自的原因。
-- 登入異常不會立即重整頁面；達到既有的連續健康失敗門檻後，仍會關閉該頁。
+- 登入異常時，服務會重新讀取 `storage_state_path` 檔，把其中的 cookies（含 `auth-token`）寫回執行中的瀏覽器，再重整頁面（`login_restore_attempted`；寫入失敗記 `login_restore_failed`）。登入狀態由所有頻道共用，重試次數也全頻道合計，任一頻道恢復健康即歸零（`login_restore_succeeded`）。達到既有的連續健康失敗門檻後，仍會關閉該頁。
+- 重新登入 10 次仍失敗時，記 `login_restore_exhausted` 並推播「🔑 Twitch 登入失效」一次；之後仍會繼續重試，恢復後才會重新計數與通知。
 - 健康失敗造成的 session 失效，沿用 `browser.session_start.failure_backoff_seconds`（預設 `[30, 60, 120]`），之後以 `maximum_cooldown_seconds`（預設 900 秒）延後重試，實際重試時間取決於下一次排程。它與啟動失敗共用計數，短暫成功開頁不會清除，穩定達 `browser.recovery.stable_reset_seconds` 才重設。
 - `channel_health_recovery_backoff` 記錄頻道、累計失敗數與下次可重試時間 `retryAtMs`。此路徑不算 page crash，也不觸發崩潰通知或瀏覽器崩潰回收。
 
-持續出現登入異常時，在本機執行 `npm run twitch:login` 重新登入並匯出狀態，把檔案放回部署掛載的位置，再重啟服務。HTTP 429 仍記為 warn；重試退避不會解除 Twitch 的限流，也無法自動恢復登入。
+收到登入失效通知，或持續出現登入異常時，表示 `auth-token` 本身已失效。請在本機執行 `npm run twitch:login` 重新登入並匯出狀態，把檔案放回部署掛載的位置，再重啟服務。HTTP 429 仍記為 warn；重試退避不會解除 Twitch 的限流，也無法自動恢復登入。
 
 ## 安全與限制
 

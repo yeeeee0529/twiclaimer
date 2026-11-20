@@ -5,6 +5,7 @@ pub(crate) mod channel_url;
 pub(crate) mod chat_disabler;
 pub(crate) mod diagnostics;
 pub(crate) mod health;
+pub(crate) mod login_recovery;
 pub(crate) mod manager;
 pub(crate) mod page_adapter;
 pub(crate) mod reward_claimer;

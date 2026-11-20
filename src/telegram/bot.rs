@@ -36,7 +36,8 @@ use crate::notifications::bot_command_context::{
 };
 use crate::notifications::bot_notifications::{
     BrowserRestartNotification, ContainerRestartNotification, format_browser_restart_message,
-    format_container_restart_message, format_page_crash_message,
+    format_container_restart_message, format_login_recovery_exhausted_message,
+    format_page_crash_message,
 };
 use crate::telegram::api::{
     TelegramApi, TelegramApiError, TelegramBotCommand, TelegramErrorCategory,
@@ -141,6 +142,9 @@ pub(crate) trait TelegramBot: Send + Sync {
 
     /// 舊版 `notifyPageCrash(channel)`。
     async fn notify_page_crash(&self, channel: &str);
+
+    /// 登入恢復重試用盡的通知。
+    async fn notify_login_recovery_exhausted(&self, attempts: u64);
 
     /// 舊版 `notifyBrowserRestart(event)`。
     async fn notify_browser_restart(&self, event: &BrowserRestartNotification);
@@ -459,6 +463,12 @@ impl BotCore {
     /// 舊版 `notifyPageCrash(channel)`。
     async fn notify_page_crash(&self, channel: &str) {
         self.broadcast(&format_page_crash_message(channel), None)
+            .await;
+    }
+
+    /// 登入恢復重試用盡的通知。
+    async fn notify_login_recovery_exhausted(&self, attempts: u64) {
+        self.broadcast(&format_login_recovery_exhausted_message(attempts), None)
             .await;
     }
 
@@ -1229,6 +1239,10 @@ impl TelegramBot for DefaultTelegramBot {
 
     async fn notify_page_crash(&self, channel: &str) {
         self.core.notify_page_crash(channel).await;
+    }
+
+    async fn notify_login_recovery_exhausted(&self, attempts: u64) {
+        self.core.notify_login_recovery_exhausted(attempts).await;
     }
 
     async fn notify_browser_restart(&self, event: &BrowserRestartNotification) {

@@ -263,24 +263,7 @@ impl BrowserAdapter {
         // 3. storageState：cookies 與 localStorage。
         if let Some(state_path) = storage_state {
             let state = read_storage_state(state_path)?;
-            if let Some(cookies) = state.get("cookies").filter(|cookies| cookies.is_array()) {
-                let cookie_params = cookies
-                    .as_array()
-                    .map(|cookies| {
-                        cookies
-                            .iter()
-                            .map(chromium_cookie_param)
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                    .transpose()?;
-                launched
-                    .send_command(
-                        None,
-                        "Storage.setCookies",
-                        json!({"cookies": cookie_params, "browserContextId": context_id}),
-                    )
-                    .await?;
-            }
+            apply_storage_state_cookies(launched, &context_id, &state).await?;
             // 4. 有 localStorage 的 origin：開暫時頁逐 origin 寫入（照 Playwright 的
             //    setStorageState：fulfill 攔截導覽 → 導向 origin → 寫 localStorage）。
             let origins = state
@@ -314,6 +297,30 @@ impl BrowserAdapter {
     pub(crate) async fn close(&self) {
         self.shared.launched.close().await;
     }
+}
+
+/// 把 storageState 的 cookies 以 `Storage.setCookies` 寫入指定 context
+/// （§7.3.3 第 3 步；登入恢復時也用來重新注入同一份 cookies）。
+async fn apply_storage_state_cookies(
+    launched: &LaunchedBrowser,
+    context_id: &str,
+    state: &Value,
+) -> Result<(), DriverError> {
+    let Some(cookies) = state.get("cookies").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let cookie_params = cookies
+        .iter()
+        .map(chromium_cookie_param)
+        .collect::<Result<Vec<_>, _>>()?;
+    launched
+        .send_command(
+            None,
+            "Storage.setCookies",
+            json!({"cookies": cookie_params, "browserContextId": context_id}),
+        )
+        .await?;
+    Ok(())
 }
 
 /// storageState 的 origins 還原（§7.3.3 第 4 步）。
@@ -628,6 +635,22 @@ impl BrowserContextAdapter {
                 .await?;
         }
         Ok(())
+    }
+
+    /// 登入恢復：重新讀取 storageState 檔，把其中的 cookies（含 `auth-token`）
+    /// 寫回目前的 context。localStorage 不重寫（登入只依賴 cookies，且重寫需要
+    /// 開暫時頁導覽各 origin）。
+    pub(crate) async fn restore_storage_state_cookies(
+        &self,
+        storage_state: &Path,
+    ) -> Result<(), DriverError> {
+        let state = read_storage_state(storage_state)?;
+        apply_storage_state_cookies(
+            &self.shared.browser.launched,
+            &self.shared.context_id,
+            &state,
+        )
+        .await
     }
 
     /// 聊天室封鎖（§7.3.6）：把 init script 加入 context（照舊版

@@ -46,6 +46,7 @@ use super::health::{
     ChannelHealthEvaluator, ChannelHealthReason, ChannelHealthResult, ContentWarningAcceptResult,
     DefaultChannelHealthEvaluator, HealthLocator, HealthPage, accept_content_warning,
 };
+use super::login_recovery::LoginRecoveryTracker;
 use super::manager::{BrowserManager, ExclusiveQueue};
 use super::reward_claimer::RewardClaimResult;
 use super::safe_logging::safe_error_message;
@@ -445,6 +446,14 @@ impl SessionPage for ManagedSessionPage {
 pub(crate) trait SessionBrowserManager: Send + Sync {
     async fn create_page(&self, channel: &str) -> Result<Arc<dyn SessionPage>, DriverError>;
     async fn close_page(&self, channel: &str) -> Result<(), DriverError>;
+
+    /// 登入恢復：以 storageState 檔的 cookies 重新登入（預設回錯誤；測試 fake 可覆寫）。
+    async fn restore_login_state(&self) -> Result<(), DriverError> {
+        Err(DriverError::new(
+            "Error",
+            "restore_login_state is not supported by this browser manager",
+        ))
+    }
 }
 
 /// 正式端轉接：[`BrowserManager`]（manager 模組）→ [`SessionBrowserManager`]。
@@ -467,6 +476,10 @@ impl SessionBrowserManager for ManagedSessionBrowserManager {
 
     async fn close_page(&self, channel: &str) -> Result<(), DriverError> {
         self.inner.close_page(channel).await
+    }
+
+    async fn restore_login_state(&self) -> Result<(), DriverError> {
+        self.inner.restore_login_state().await
     }
 }
 
@@ -694,6 +707,8 @@ pub(crate) struct DefaultChannelSessionFactoryOptions {
     pub(crate) on_invalidated: Option<Arc<dyn ChannelSessionInvalidationObserver>>,
     pub(crate) on_page_refresh: Option<Arc<dyn ChannelSessionRefreshObserver>>,
     pub(crate) on_container_restart_requested: Option<Arc<dyn ContainerRestartRequestObserver>>,
+    /// 登入恢復的全域計數；`None` 時維持舊行為（登入失敗不重新登入、不 reload）。
+    pub(crate) login_recovery: Option<Arc<LoginRecoveryTracker>>,
     pub(crate) page_operation_drain_timeout_ms: Option<u64>,
     pub(crate) points_claim_retry_attempts: Option<u64>,
     pub(crate) points_claim_retry_delay_ms: Option<u64>,
@@ -714,6 +729,8 @@ pub(crate) struct DefaultChannelSessionOptions {
     pub(crate) on_invalidated: Option<Arc<dyn ChannelSessionInvalidationObserver>>,
     pub(crate) on_page_refresh: Option<Arc<dyn ChannelSessionRefreshObserver>>,
     pub(crate) on_container_restart_requested: Option<Arc<dyn ContainerRestartRequestObserver>>,
+    /// 登入恢復的全域計數；`None` 時維持舊行為（登入失敗不重新登入、不 reload）。
+    pub(crate) login_recovery: Option<Arc<LoginRecoveryTracker>>,
     pub(crate) page_operation_drain_timeout_ms: Option<u64>,
     pub(crate) points_claim_retry_attempts: Option<u64>,
     pub(crate) points_claim_retry_delay_ms: Option<u64>,
@@ -744,6 +761,7 @@ impl DefaultChannelSessionFactory {
             on_invalidated: self.options.on_invalidated.clone(),
             on_page_refresh: self.options.on_page_refresh.clone(),
             on_container_restart_requested: self.options.on_container_restart_requested.clone(),
+            login_recovery: self.options.login_recovery.clone(),
             page_operation_drain_timeout_ms: self.options.page_operation_drain_timeout_ms,
             points_claim_retry_attempts: self.options.points_claim_retry_attempts,
             points_claim_retry_delay_ms: self.options.points_claim_retry_delay_ms,
@@ -1365,6 +1383,8 @@ impl Inner {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.consecutive_health_failures = 0;
             state.current = ChannelSessionState::Watching;
+            drop(state);
+            Inner::record_login_healthy(this);
             return result;
         }
 
@@ -1401,6 +1421,14 @@ impl Inner {
             // 欄位值（SanitizedValue 內含 Rc）在 await 前結束生命週期（D13）。
         }
 
+        let is_login_failure = matches!(
+            result.reason,
+            ChannelHealthReason::LoginRequired | ChannelHealthReason::LoginMissing
+        );
+        // 登入恢復：先以現有 auth-token 重新登入（cookies 屬於整個 context，
+        // 即使本 session 隨後因門檻失效，下一個 session 的頁面也會沿用）。
+        let login_restored = is_login_failure && Inner::restore_login(this).await;
+
         if consecutive as u64 >= this.health_failure_threshold {
             this.fail_session().await;
             return;
@@ -1414,25 +1442,93 @@ impl Inner {
             state.current = ChannelSessionState::Recovering;
         }
         // d49363d：登入問題或第一次失敗以外的失敗不立即 reload；頁面已關閉也略過。
-        if matches!(
-            result.reason,
-            ChannelHealthReason::LoginRequired | ChannelHealthReason::LoginMissing
-        ) || consecutive != 1
-            || page.is_closed()
-        {
+        // 例外：登入 cookies 已重新寫入時 reload，讓頁面以新的登入狀態載入。
+        let should_reload = if is_login_failure {
+            login_restored
+        } else {
+            consecutive == 1
+        };
+        if !should_reload || page.is_closed() {
             return;
         }
 
-        if let Err(error) = this
-            .reload_during_page_operation(page, "health_failure")
-            .await
-        {
+        let reload_reason = if is_login_failure {
+            "login_restore"
+        } else {
+            "health_failure"
+        };
+        if let Err(error) = this.reload_during_page_operation(page, reload_reason).await {
             this.logger.warn(
                 "page_reload_failed",
                 Some(&fields(vec![
                     ("channel", sv_str(&this.channel)),
-                    ("reason", sv_str("health_failure")),
+                    ("reason", sv_str(reload_reason)),
                     ("error", sv_str(safe_error_message(Some(&error.message)))),
+                ])),
+            );
+        }
+    }
+
+    /// 登入恢復：記一次失敗、必要時通知使用者，再以 storageState 的 cookies
+    /// 重新登入。未設定 tracker 時不做任何事（回 false）；回傳是否已重新寫入。
+    async fn restore_login(this: &Arc<Inner>) -> bool {
+        let Some(tracker) = this.login_recovery.as_ref() else {
+            return false;
+        };
+        let decision = tracker.record_login_failure();
+        if decision.alert {
+            let attempts = decision.attempt - 1;
+            this.logger.warn(
+                "login_restore_exhausted",
+                Some(&fields(vec![
+                    ("channel", sv_str(&this.channel)),
+                    ("attempts", sv_num(attempts as f64)),
+                ])),
+            );
+            if let Some(observer) = tracker.observer() {
+                // 通知不阻塞健康檢查流程。
+                tokio::spawn(async move {
+                    observer.on_login_recovery_exhausted(attempts).await;
+                });
+            }
+        }
+        match this.browser_manager.restore_login_state().await {
+            Ok(()) => {
+                this.logger.info(
+                    "login_restore_attempted",
+                    Some(&fields(vec![
+                        ("channel", sv_str(&this.channel)),
+                        ("attempt", sv_num(decision.attempt as f64)),
+                    ])),
+                );
+                true
+            }
+            Err(error) => {
+                this.logger.warn(
+                    "login_restore_failed",
+                    Some(&fields(vec![
+                        ("channel", sv_str(&this.channel)),
+                        ("attempt", sv_num(decision.attempt as f64)),
+                        ("error", sv_str(safe_error_message(Some(&error.message)))),
+                    ])),
+                );
+                false
+            }
+        }
+    }
+
+    /// 健康成功：登入恢復計數歸零；先前有重試過時記一筆恢復成功。
+    fn record_login_healthy(this: &Arc<Inner>) {
+        let Some(tracker) = this.login_recovery.as_ref() else {
+            return;
+        };
+        let attempts = tracker.record_healthy();
+        if attempts > 0 {
+            this.logger.info(
+                "login_restore_succeeded",
+                Some(&fields(vec![
+                    ("channel", sv_str(&this.channel)),
+                    ("attempts", sv_num(attempts as f64)),
                 ])),
             );
         }
@@ -2114,6 +2210,7 @@ struct Inner {
     on_invalidated: Option<Arc<dyn ChannelSessionInvalidationObserver>>,
     on_page_refresh: Option<Arc<dyn ChannelSessionRefreshObserver>>,
     on_container_restart_requested: Option<Arc<dyn ContainerRestartRequestObserver>>,
+    login_recovery: Option<Arc<LoginRecoveryTracker>>,
     page_operation_drain_timeout_ms: u64,
     points_claim_retry_attempts: u64,
     points_claim_retry_delay_ms: u64,
@@ -2147,6 +2244,7 @@ impl DefaultChannelSession {
             on_invalidated,
             on_page_refresh,
             on_container_restart_requested,
+            login_recovery,
             page_operation_drain_timeout_ms,
             points_claim_retry_attempts,
             points_claim_retry_delay_ms,
@@ -2178,6 +2276,7 @@ impl DefaultChannelSession {
             on_invalidated,
             on_page_refresh,
             on_container_restart_requested,
+            login_recovery,
             page_operation_drain_timeout_ms: positive_integer(
                 page_operation_drain_timeout_ms,
                 DEFAULT_PAGE_OPERATION_DRAIN_TIMEOUT_MS,

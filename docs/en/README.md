@@ -324,7 +324,7 @@ Polling has a network deadline of `polling_timeout_seconds` plus 10 seconds. A t
 
 ### Proactive pushes
 
-Service start and stop, stream online and offline, reward claimed or click failure, page crash, browser restart, and an upcoming container restart (fatal path). Scheduled and manual refreshes do not push.
+Service start and stop, stream online and offline, reward claimed or click failure, page crash, browser restart, an upcoming container restart (fatal path), and a Twitch login failure (10 automatic re-login attempts failed). Scheduled and manual refreshes do not push.
 
 A bot token grants management capability. Do not commit it or post it publicly.
 
@@ -388,11 +388,12 @@ Proactive pushes are the same as on Telegram. A Discord bot token grants managem
 ### Login failures
 
 - `page_health_failed.reason: login_missing` means the page shows the ordinary login button. `login_required` means an explicit login gate. Neither counts as healthy viewing or proves points are accruing. Player errors and offline states keep their own reasons.
-- A login failure does not trigger an immediate reload. The existing consecutive-failure threshold still closes the page.
+- On a login failure the service rereads the `storage_state_path` file, writes its cookies (including `auth-token`) back into the running browser, and reloads the page (`login_restore_attempted`; a write error logs `login_restore_failed`). Login state is shared by all channels, so attempts are counted across channels and reset when any channel becomes healthy again (`login_restore_succeeded`). The existing consecutive-failure threshold still closes the page.
+- After 10 failed re-login attempts the service logs `login_restore_exhausted` and pushes "🔑 Twitch 登入失效" once. It keeps retrying; counting and notification start over only after login recovers.
 - Session invalidation caused by health failures reuses `browser.session_start.failure_backoff_seconds` (default `[30, 60, 120]`), then retries after `maximum_cooldown_seconds` (default 900 seconds). The actual retry time depends on the next scheduler tick. It shares the failure counter with startup failures. Opening a page briefly does not reset it; staying stable for `browser.recovery.stable_reset_seconds` does.
 - `channel_health_recovery_backoff` reports the channel, accumulated failures, and the next eligible retry time `retryAtMs`. This path is not a page crash and triggers neither crash notifications nor browser crash recovery.
 
-If login failures persist, run `npm run twitch:login` locally to log in and export the state again, put the file back where the deployment mounts it, and restart the service. HTTP 429 still logs at warn. Backoff cannot lift Twitch rate limits or restore authentication.
+If you get the login failure notification or login failures persist, the `auth-token` itself is no longer valid. Run `npm run twitch:login` locally to log in and export the state again, put the file back where the deployment mounts it, and restart the service. HTTP 429 still logs at warn. Backoff cannot lift Twitch rate limits or restore authentication.
 
 ## Safety and limits
 

@@ -70,6 +70,9 @@ use super::stall_watchdog::{
     StallRestartRequester, StallSchedulerSource, StallWatchdogLogger,
 };
 use crate::browser::cdp::context::DriverError;
+use crate::browser::login_recovery::{
+    DEFAULT_LOGIN_RECOVERY_MAX_ATTEMPTS, LoginRecoveryAlertObserver, LoginRecoveryTracker,
+};
 use crate::browser::manager::{BrowserManager, DefaultBrowserManager};
 use crate::browser::reward_claimer::{
     RewardClaimer, RewardClaimerClock, RewardClaimerLogger, RewardClaimerOptions,
@@ -481,6 +484,23 @@ async fn notify_page_crash(bots: &BotsCell, channel: &str) {
     join_all(futures).await;
 }
 
+/// 登入恢復重試用盡：同時通知兩個 bot。
+async fn notify_login_recovery_exhausted(bots: &BotsCell, attempts: u64) {
+    let (telegram, discord) = bots.snapshot();
+    let mut futures: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = Vec::new();
+    if let Some(bot) = telegram {
+        futures.push(Box::pin(async move {
+            bot.notify_login_recovery_exhausted(attempts).await
+        }));
+    }
+    if let Some(bot) = discord {
+        futures.push(Box::pin(async move {
+            bot.notify_login_recovery_exhausted(attempts).await
+        }));
+    }
+    join_all(futures).await;
+}
+
 /// 對應舊版 `notify((bot) => bot.notifyBrowserRestart(event))`。
 async fn notify_browser_restart(bots: &BotsCell, event: &BrowserRestartNotification) {
     let (telegram, discord) = bots.snapshot();
@@ -682,6 +702,18 @@ impl BrowserRestartedObserver for BrowserRestartedRouter {
             notify_browser_restart(&bots, &notification).await;
         });
         Ok(())
+    }
+}
+
+/// 登入恢復重試用盡的通知：轉送 Discord／Telegram。
+struct LoginRecoveryAlertRouter {
+    bots: Arc<BotsCell>,
+}
+
+#[async_trait]
+impl LoginRecoveryAlertObserver for LoginRecoveryAlertRouter {
+    async fn on_login_recovery_exhausted(&self, attempts: u64) {
+        notify_login_recovery_exhausted(&self.bots, attempts).await;
     }
 }
 
@@ -1080,6 +1112,8 @@ struct RuntimeChannelSessionFactory {
     logger: Arc<SharedLogger>,
     on_invalidated: Arc<dyn ChannelSessionInvalidationObserver>,
     on_container_restart_requested: Arc<dyn ContainerRestartRequestObserver>,
+    /// 所有 session 共用的登入恢復計數（登入狀態屬於整個 context）。
+    login_recovery: Arc<LoginRecoveryTracker>,
 }
 
 impl SessionChannelSessionFactory for RuntimeChannelSessionFactory {
@@ -1105,6 +1139,7 @@ impl SessionChannelSessionFactory for RuntimeChannelSessionFactory {
             on_invalidated: Some(Arc::clone(&self.on_invalidated)),
             on_page_refresh: None,
             on_container_restart_requested: Some(Arc::clone(&self.on_container_restart_requested)),
+            login_recovery: Some(Arc::clone(&self.login_recovery)),
             page_operation_drain_timeout_ms: None,
             points_claim_retry_attempts: None,
             points_claim_retry_delay_ms: None,
@@ -1198,6 +1233,12 @@ pub(crate) async fn create_default_runtime(
         on_container_restart_requested: Arc::new(SessionRestartRequestRouter {
             controller: Arc::clone(&container_restart_controller),
         }) as Arc<dyn ContainerRestartRequestObserver>,
+        login_recovery: Arc::new(LoginRecoveryTracker::new(
+            DEFAULT_LOGIN_RECOVERY_MAX_ATTEMPTS,
+            Some(Arc::new(LoginRecoveryAlertRouter {
+                bots: Arc::clone(&bots),
+            }) as Arc<dyn LoginRecoveryAlertObserver>),
+        )),
     });
 
     // 舊版 `const sessionManager = new DefaultSessionManager(sessionFactory, { … })`。

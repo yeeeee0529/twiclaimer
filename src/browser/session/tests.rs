@@ -25,6 +25,7 @@ use crate::browser::cdp::context::DriverError;
 use crate::browser::health::{
     ChannelHealthEvaluator, ChannelHealthReason, ChannelHealthResult, HealthPage,
 };
+use crate::browser::login_recovery::{LoginRecoveryAlertObserver, LoginRecoveryTracker};
 use crate::browser::reward_claimer::RewardClaimResult;
 use crate::browser::selectors::{
     CHANNEL_HEALTH_SELECTORS, COMMUNITY_POINTS_BALANCE_SELECTOR, SIDE_NAV_TOGGLE_SELECTOR,
@@ -538,6 +539,7 @@ impl SessionLocator for MockLocator {
 struct MockManagerShared {
     create_page_calls: AtomicU32,
     close_page_calls: Mutex<Vec<String>>,
+    restore_login_calls: AtomicU32,
 }
 
 /// mock 的 BrowserManager（只回固定 page；呼叫次數照舊測試斷言）。
@@ -552,6 +554,7 @@ fn create_browser_manager(page: &Arc<MockPage>) -> Arc<MockBrowserManager> {
         shared: Arc::new(MockManagerShared {
             create_page_calls: AtomicU32::new(0),
             close_page_calls: Mutex::new(Vec::new()),
+            restore_login_calls: AtomicU32::new(0),
         }),
     })
 }
@@ -571,9 +574,20 @@ impl SessionBrowserManager for MockBrowserManager {
             .push(channel.to_string());
         Ok(())
     }
+
+    async fn restore_login_state(&self) -> Result<(), DriverError> {
+        self.shared
+            .restore_login_calls
+            .fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 impl MockBrowserManager {
+    fn restore_login_calls(&self) -> u32 {
+        self.shared.restore_login_calls.load(Ordering::SeqCst)
+    }
+
     fn create_page_calls(&self) -> u32 {
         self.shared.create_page_calls.load(Ordering::SeqCst)
     }
@@ -940,6 +954,7 @@ struct SessionParts {
     on_invalidated: Option<Arc<MockInvalidationObserver>>,
     on_page_refresh: Option<Arc<MockRefreshObserver>>,
     on_container_restart_requested: Option<Arc<MockRestartObserver>>,
+    login_recovery: Option<Arc<LoginRecoveryTracker>>,
     page_operation_drain_timeout_ms: Option<u64>,
     points_claim_retry_attempts: Option<u64>,
     points_claim_retry_delay_ms: Option<u64>,
@@ -961,6 +976,7 @@ impl SessionParts {
             on_invalidated: None,
             on_page_refresh: None,
             on_container_restart_requested: None,
+            login_recovery: None,
             page_operation_drain_timeout_ms: None,
             points_claim_retry_attempts: None,
             points_claim_retry_delay_ms: None,
@@ -990,6 +1006,11 @@ impl SessionParts {
 
     fn with_restart_observer(mut self, observer: Arc<MockRestartObserver>) -> Self {
         self.on_container_restart_requested = Some(observer);
+        self
+    }
+
+    fn with_login_recovery(mut self, tracker: Arc<LoginRecoveryTracker>) -> Self {
+        self.login_recovery = Some(tracker);
         self
     }
 
@@ -1033,6 +1054,7 @@ impl SessionParts {
             on_container_restart_requested: self
                 .on_container_restart_requested
                 .map(|observer| observer as Arc<dyn ContainerRestartRequestObserver>),
+            login_recovery: self.login_recovery,
             page_operation_drain_timeout_ms: self.page_operation_drain_timeout_ms,
             points_claim_retry_attempts: self.points_claim_retry_attempts,
             points_claim_retry_delay_ms: self.points_claim_retry_delay_ms,
@@ -1925,6 +1947,116 @@ async fn login_reasons_skip_reload_and_trigger_threshold_failure() {
     }
 }
 
+/// 可切換結果的 health evaluator（登入恢復測試用）。
+struct SwitchableHealthEvaluator {
+    result: Mutex<ChannelHealthResult>,
+}
+
+#[async_trait]
+impl ChannelHealthEvaluator for SwitchableHealthEvaluator {
+    async fn evaluate(
+        &self,
+        _page: &dyn HealthPage,
+        _target_url: &str,
+    ) -> Result<ChannelHealthResult, DriverError> {
+        Ok(self.result.lock().unwrap().clone())
+    }
+}
+
+/// 記錄登入恢復用盡通知的 observer。
+struct MockLoginAlertObserver {
+    calls: Mutex<Vec<u64>>,
+}
+
+#[async_trait]
+impl LoginRecoveryAlertObserver for MockLoginAlertObserver {
+    async fn on_login_recovery_exhausted(&self, attempts: u64) {
+        self.calls.lock().unwrap().push(attempts);
+    }
+}
+
+// 登入恢復：login 失敗先重新登入並 reload；重試達上限後通知一次；健康成功後歸零。
+#[tokio::test(start_paused = true)]
+async fn login_failure_restores_login_reloads_and_alerts_after_max_attempts() {
+    let page = create_mock_page(MockPageInput {
+        marker: Some(HealthMarker::LiveContent),
+        ..MockPageInput::default()
+    });
+    let manager = create_browser_manager(&page);
+    let logger = MockLogger::new();
+    let alerts = Arc::new(MockLoginAlertObserver {
+        calls: Mutex::new(Vec::new()),
+    });
+    let tracker = Arc::new(LoginRecoveryTracker::new(
+        2,
+        Some(Arc::clone(&alerts) as Arc<dyn LoginRecoveryAlertObserver>),
+    ));
+    let evaluator = Arc::new(SwitchableHealthEvaluator {
+        result: Mutex::new(ChannelHealthResult::failed(
+            ChannelHealthReason::LoginMissing,
+        )),
+    });
+    let session = SessionParts::new(&page, create_reward_claimer(), &manager)
+        .with_logger(logger.clone())
+        .with_evaluator(Arc::clone(&evaluator) as Arc<dyn ChannelHealthEvaluator>)
+        .with_login_recovery(Arc::clone(&tracker))
+        .with_invalidated(MockInvalidationObserver::new())
+        .build();
+    session.start().await.unwrap();
+    let reloads_before = page.reload_calls();
+
+    // 前兩次：重新登入並 reload，尚未通知。
+    session.check_health().await;
+    session.check_health().await;
+    assert_eq!(manager.restore_login_calls(), 2);
+    assert_eq!(page.reload_calls(), reloads_before + 2);
+    assert!(alerts.calls.lock().unwrap().is_empty());
+
+    // 第三次：已重試 2 次仍失敗 → 通知一次；仍重新登入，但達門檻關閉 session（不 reload）。
+    session.check_health().await;
+    assert_eq!(manager.restore_login_calls(), 3);
+    assert_eq!(page.reload_calls(), reloads_before + 2);
+    assert_eq!(session.state(), ChannelSessionState::Failed);
+    eventually_assert(
+        || alerts.calls.lock().unwrap().clone() == vec![2],
+        "login recovery alert is sent once with attempts",
+    )
+    .await;
+    assert_eq!(
+        logger
+            .fields_of(LogLevel::Info, "login_restore_attempted")
+            .len(),
+        3
+    );
+    assert_eq!(
+        logger
+            .fields_of(LogLevel::Warn, "login_restore_exhausted")
+            .len(),
+        1
+    );
+
+    // 新 session（共用 tracker）健康成功 → 計數歸零並記錄恢復。
+    *evaluator.result.lock().unwrap() = ChannelHealthResult::healthy();
+    let page = create_mock_page(MockPageInput {
+        marker: Some(HealthMarker::LiveContent),
+        ..MockPageInput::default()
+    });
+    let manager = create_browser_manager(&page);
+    let session = SessionParts::new(&page, create_reward_claimer(), &manager)
+        .with_logger(logger.clone())
+        .with_evaluator(Arc::clone(&evaluator) as Arc<dyn ChannelHealthEvaluator>)
+        .with_login_recovery(Arc::clone(&tracker))
+        .build();
+    session.start().await.unwrap();
+    assert_eq!(session.check_health().await, ChannelHealthResult::healthy());
+    assert_eq!(
+        logger.fields_of(LogLevel::Info, "login_restore_succeeded"),
+        vec![json!({"channel": CHANNEL, "attempts": 3})]
+    );
+    assert_eq!(tracker.record_healthy(), 0);
+    session.stop("test_complete").await.unwrap();
+}
+
 // 回歸測試：健康檢查持有 page operation 佇列時，手動 reload 已登記 flight 並排在佇列後方；
 // 健康檢查判定要 reload 時必須略過，而不是等待那個排隊中的 reload（循環等待）。
 #[tokio::test(start_paused = true)]
@@ -2628,6 +2760,7 @@ async fn factory_only_accepts_validated_configured_channel_names() {
         on_invalidated: None,
         on_page_refresh: None,
         on_container_restart_requested: None,
+        login_recovery: None,
         page_operation_drain_timeout_ms: None,
         points_claim_retry_attempts: None,
         points_claim_retry_delay_ms: None,

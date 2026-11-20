@@ -64,6 +64,13 @@ pub(crate) fn format_browser_restart_message(event: &BrowserRestartNotification)
     format!("♻️ Firefox 瀏覽器已重啟（{mode_label}）")
 }
 
+/// 登入恢復重試用盡的通知文字。
+pub(crate) fn format_login_recovery_exhausted_message(attempts: u64) -> String {
+    format!(
+        "🔑 Twitch 登入失效\n已用現有 auth-token 重新登入 {attempts} 次仍失敗，請更新登入狀態檔（storageState）後重啟服務"
+    )
+}
+
 /// 對應舊版 `formatPageCrashMessage`。
 pub(crate) fn format_page_crash_message(channel: &str) -> String {
     format!("💥 {channel} 觀看頁面崩潰")
