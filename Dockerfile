@@ -2,7 +2,7 @@
 ARG UBUNTU_IMAGE=ubuntu:noble
 ARG RUST_VERSION=1.99.1
 
-# 執行期共用：Playwright 1.62.1 nativeDeps.ts 的 ubuntu24.04 chromium 套件，加上字型
+# 執行期共用：套件清單沿用 Playwright 1.62.1 nativeDeps.ts 的 ubuntu24.04 chromium 套件，加上字型；升 1.66.0 時未逐項核對新版 nativeDeps，production stage 的 ldd 檢查會擋下缺漏
 FROM ${UBUNTU_IMAGE} AS runtime-base
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
