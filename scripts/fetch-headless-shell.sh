@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# 下載與 Playwright 1.62.1 相同版本的 headless shell，並輸出可執行檔路徑。
+# 下載與 Playwright 1.66.0 相同版本的 headless shell，並輸出可執行檔路徑。
 # 用法：scripts/fetch-headless-shell.sh [--dest 目錄] [linux64|linux-arm64|mac-arm64|mac-x64]
 # - 未指定平台時依本機判斷。
 # - SHA256 記錄在 chrome/SHA256SUMS（格式：<sha256> <版本> <平台>）。
 #   檔案裡沒有該平台時會記錄首次下載的值；設定 REQUIRE_SHA256=1（Docker build）則直接失敗。
 set -euo pipefail
 
-CHROME_VERSION=151.0.7922.34   # Playwright 1.62.1 browsers.json：chromium-headless-shell
-PW_CHROMIUM_REVISION=1234      # linux-arm64 沒有 Chrome for Testing 版本，改用 Playwright 的同版建置
+CHROME_VERSION=160.0.8195.19   # Playwright 1.66.0 browsers.json：chromium-headless-shell（revision 1259）
+# Playwright 1.65 起 linux-arm64 也改用 Chrome for Testing 建置，與其他平台相同來源
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 dest=""
@@ -28,14 +28,10 @@ if [[ -z "${platform}" ]]; then
   esac
 fi
 case "${platform}" in
-  linux64 | mac-arm64 | mac-x64)
+  linux64 | linux-arm64 | mac-arm64 | mac-x64)
     url="https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/${platform}/chrome-headless-shell-${platform}.zip"
     dir="chrome-headless-shell-${platform}"
     bin="chrome-headless-shell" ;;
-  linux-arm64)
-    url="https://cdn.playwright.dev/builds/chromium/${PW_CHROMIUM_REVISION}/chromium-headless-shell-linux-arm64.zip"
-    dir="chrome-linux"
-    bin="headless_shell" ;;
   *) echo "未知平台：${platform}" >&2; exit 1 ;;
 esac
 
