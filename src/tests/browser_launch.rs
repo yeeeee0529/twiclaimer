@@ -293,7 +293,7 @@ async fn launch_with_real_headless_shell_reports_version_and_leaves_nothing_behi
     let browser = BrowserLauncher::new().launch().await.unwrap();
     assert_eq!(
         browser.get_version(),
-        "151.0.7922.34",
+        "160.0.8195.19",
         "G1：get_version() 應為下載的 headless shell 版本"
     );
 
